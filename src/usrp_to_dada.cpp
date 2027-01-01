@@ -454,8 +454,8 @@ public:
     }
 
     // Returns a pointer into the current ring block with 'avail' writable
-    // bytes.  Blocks until a free block is available -- that back pressure is
-    // what surfaces as a USRP overflow when the consumer cannot keep up.
+    // bytes.  Blocks until a free block is available -- that wait is what
+    // surfaces as a USRP overflow when the DADA client cannot keep up.
     char* reserve(uint64_t& avail)
     {
         if (!have_block_)
@@ -525,7 +525,7 @@ private:
                     ring_full_warned_ = true;
                     note(name_
                          + ": DADA ring is full, waiting for a free block. "
-                           "Is a reader attached and keeping up?");
+                           "Is a DADA client attached and keeping up?");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
@@ -755,7 +755,14 @@ static void pin_thread(int) {}
 #endif
 
 // Ring occupancy as a phrase, so an overflow or gap message says at a glance
-// whether the reader was the bottleneck or the receive path was.
+// which side fell behind: the DADA client reading the ring, or this USRP
+// process collecting samples from the radio.
+//
+// The test is a threshold, not "all but one block".  The old test
+// (nfull + 1 >= nbufs) only called the ring full at 267 of 268, so a DADA
+// client that was 266 blocks behind -- plainly not reading -- was told the
+// opposite.  Occupancy between the two thresholds is genuinely ambiguous and
+// gets no verdict at all.
 static std::string ring_note(DadaWriter* dada)
 {
     if (dada == nullptr)
@@ -764,10 +771,21 @@ static std::string ring_note(DadaWriter* dada)
     if (nb == 0)
         return "";
     const uint64_t nf = dada->nfull();
-    std::string s     = " (ring " + std::to_string(nf) + "/" + std::to_string(nb);
-    if (nf + 1 >= nb)
-        return s + ", FULL: the reader is the bottleneck)";
-    return s + ": not ring back-pressure, the receive path is the bottleneck)";
+    // Branch on the same rounded percentage that gets printed, so the number
+    // and the verdict beside it can never disagree.
+    const int pct       = (int)llround(100.0 * double(nf) / double(nb));
+    const std::string s = " (ring " + std::to_string(nf) + "/" + std::to_string(nb)
+        + " = " + std::to_string(pct) + "% full";
+
+    if (pct >= 90)
+        return s
+            + ": the DADA client is not reading fast enough, so the USRP process "
+              "was left waiting for a free block instead of collecting samples)";
+    if (pct <= 10)
+        return s
+            + ": the DADA client is keeping up, so these samples were already "
+              "lost between the radio and the USRP process)";
+    return s + ": neither the DADA client nor the USRP process is clearly stalled)";
 }
 
 // ---------------------------------------------------------------------------
@@ -824,9 +842,9 @@ static void rx_worker(const StreamCfg& cfg,
             if (md.error_code == uhd::rx_metadata_t::ERROR_CODE_OVERFLOW) {
                 st->overflows++;
                 if (!continue_on_bad_packet) {
-                    fail(cfg.key_str
-                         + ": overflow -- host is not consuming data fast enough "
-                           "(use --continue to zero-fill the gap and carry on)");
+                    fail(cfg.key_str + ": overflow -- samples were lost before "
+                         "the USRP process could write them" + ring_note(dada)
+                         + " (use --continue to zero-fill the gap and carry on)");
                     break;
                 }
                 note(cfg.key_str + ": overflow, will zero-fill the gap"
@@ -910,8 +928,8 @@ static void rx_worker(const StreamCfg& cfg,
                          + "--max-gap " + (boost::format("%.3f") % max_gap_secs).str()
                          + " s" + ring_note(dada) + ". Zero-filling it would mean "
                          + (boost::format("%.0f") % gap_mbytes).str()
-                         + " MB of writes in the receive thread, which would make "
-                           "the next gap larger again. Stopping rather than "
+                         + " MB of writes inside the USRP process, which would "
+                           "make the next gap larger again. Stopping rather than "
                            "spiralling; pass --max-gap 0 to disable this limit.");
                     break;
                 }
@@ -1121,15 +1139,15 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         ("dump-header",
             "also write each stream's assembled header to dada_header_<key>.txt in the "
             "working directory. Off by default; the header always goes into the ring")
-        ("affinity", po::value<std::string>(&affinity_list), "CPU to pin each receive thread to, one per stream")
-        ("priority", "enable realtime scheduling on the receive threads")
+        ("affinity", po::value<std::string>(&affinity_list), "CPU to pin each stream's worker thread to, one per stream")
+        ("priority", "enable realtime scheduling on the stream worker threads")
         ("progress", "periodically display short-term bandwidth and levels")
         ("stat-stride", po::value<size_t>(&stat_stride)->default_value(64), "sample stride used for the level statistics (0 disables)")
         ("stats", "show average bandwidth on exit")
         ("continue", "zero-fill gaps and keep going instead of aborting on an overflow or lost packet")
         ("max-gap", po::value<double>(&max_gap_secs)->default_value(0.5),
             "with --continue, abort anyway if a single gap exceeds this many seconds. "
-            "Zero-filling costs a memset of the whole gap in the receive thread, so a large "
+            "Zero-filling costs a memset of the whole gap inside the USRP process, so a large "
             "gap makes the next one larger; 0 disables the limit")
         ("null", "run without writing to DADA")
     ;
@@ -1191,7 +1209,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
 
     // Each stream owns its own ring buffer, so keys are one per stream exactly:
     // "one for all" would mean two writers on one ring.  Likewise --affinity,
-    // which is one CPU per receive thread.
+    // which is one CPU per stream worker thread.
     if (keys.size() != n_streams)
         throw std::runtime_error(
             "--key: got " + std::to_string(keys.size())
@@ -1858,15 +1876,16 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 last_drop[si] = dr;
                 std::cout << boost::format("  lost %5.1f%%  now %5.1f%%  ovf %llu")
                                  % lost_pct % now_pct % st.overflows.load();
-                // Ring occupancy: full == the reader is the bottleneck, and
-                // the Msps above will read zero because we are blocked on it.
+                // Ring occupancy: nearly full == the DADA client is not reading
+                // fast enough, and the Msps above will read zero because this
+                // process is blocked waiting for a free block.
                 if (writers[si]) {
                     const uint64_t nb = writers[si]->nbufs();
                     if (nb > 0)
                         std::cout << boost::format("  ring %llu/%llu%s")
                                          % (unsigned long long)writers[si]->nfull()
                                          % (unsigned long long)nb
-                                         % (writers[si]->nfull() >= nb ? " FULL" : "");
+                                         % (writers[si]->nfull() * 10 >= nb * 9 ? " FULL" : "");
                 }
                 std::cout << std::endl;
             }
